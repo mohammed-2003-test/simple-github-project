@@ -1,0 +1,13 @@
+name: ER-069 PR Check Test
+
+on:
+  pull_request:
+
+jobs:
+  er069-required-check:
+    if: ${{ !contains(github.event.pull_request.title, '[skip-er069]') }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Run required check
+        run: echo "ER-069 check executed successfully"
