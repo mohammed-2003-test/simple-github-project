@@ -1,0 +1,18 @@
+name: ER-068 PR Check Test
+
+on:
+  pull_request:
+
+jobs:
+  er068-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for failure marker
+        shell: bash
+        run: |
+          if [ -f er068-test/force-fail.txt ]; then
+            echo "ER-068 intentional test failure"
+            exit 1
+          fi
+          echo "ER-068 check passed"
