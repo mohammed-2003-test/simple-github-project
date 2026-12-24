@@ -1,0 +1,12 @@
+name: ER-068 CI Workflow Failed Test
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  er068-failing-job:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Simulate CI failure
+        run: exit 1
