@@ -1,0 +1,29 @@
+name: FM1 CI ER056 Cancellation Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options:
+          - cancel
+          - pass
+
+jobs:
+  ci-gate:
+    name: FM1 CI Cancellation Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Execute required CI workflow
+        shell: bash
+        env:
+          TEST_MODE: ${{ inputs.mode }}
+        run: |
+          if [ "$TEST_MODE" = "cancel" ]; then
+            echo "ER-056 test: workflow running."
+            echo "Cancel this run from GitHub Actions."
+            sleep 300
+          else
+            echo "ER-056 recovery: required workflow passed."
+          fi
