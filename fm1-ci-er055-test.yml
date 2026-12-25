@@ -1,0 +1,14 @@
+name: FM1 CI ER055 Missing SBOM Test
+run-name: ER055 ${{ inputs.mode }} sbom fixture
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Detect a missing required SBOM or verify inventory recovery"
+        required: true
+        type: choice
+        options:
+          - missing
+          - pass
+        default: missing
