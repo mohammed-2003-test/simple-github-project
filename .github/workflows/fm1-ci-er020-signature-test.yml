@@ -1,0 +1,150 @@
+name: FM1 CI ER020 Artifact Signature Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Generate an unsigned or signed artifact
+        required: true
+        default: unsigned
+        type: choice
+        options:
+          - unsigned
+          - signed
+
+run-name: ER020 ${{ inputs.mode }} artifact signature fixture
+
+permissions:
+  contents: read
+
+jobs:
+  artifact-signature:
+    name: FM1 ER020 Artifact Signature
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Generate artifact and signature evidence
+        shell: bash
+        env:
+          TEST_MODE: ${{ inputs.mode }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          mode = os.environ['TEST_MODE']
+
+          if mode not in ('unsigned', 'signed'):
+              raise SystemExit('Invalid test mode')
+
+          proof = Path('er020-evidence')
+          proof.mkdir(parents=True, exist_ok=True)
+
+          artifact = proof / 'artifact.zip'
+          signature = proof / 'artifact.zip.sig'
+          public_key = proof / 'public-key.pem'
+
+          with zipfile.ZipFile(
+              artifact, 'w', zipfile.ZIP_DEFLATED
+          ) as archive:
+              archive.writestr(
+                  'README.txt',
+                  'ZeroUI ER-020 controlled artifact fixture\n'
+              )
+
+          signature_verified = False
+
+          if mode == 'signed':
+              with tempfile.TemporaryDirectory() as temp:
+                  private_key = Path(temp) / 'private-key.pem'
+
+                  subprocess.run([
+                      'openssl', 'genpkey',
+                      '-algorithm', 'RSA',
+                      '-pkeyopt', 'rsa_keygen_bits:2048',
+                      '-out', str(private_key)
+                  ], check=True)
+
+                  subprocess.run([
+                      'openssl', 'pkey',
+                      '-in', str(private_key),
+                      '-pubout',
+                      '-out', str(public_key)
+                  ], check=True)
+
+                  subprocess.run([
+                      'openssl', 'dgst', '-sha256',
+                      '-sign', str(private_key),
+                      '-out', str(signature),
+                      str(artifact)
+                  ], check=True)
+
+                  subprocess.run([
+                      'openssl', 'dgst', '-sha256',
+                      '-verify', str(public_key),
+                      '-signature', str(signature),
+                      str(artifact)
+                  ], check=True)
+
+                  signature_verified = True
+
+          if mode == 'unsigned':
+              if signature.exists() or public_key.exists():
+                  raise SystemExit(
+                      'Unexpected signature evidence'
+                  )
+
+          def sha256(path):
+              if path.exists():
+                  return hashlib.sha256(
+                      path.read_bytes()
+                  ).hexdigest()
+              return None
+
+          summary = {
+              'schema': 'zeroui.er020.artifact_signature_fixture.v1',
+              'mode': mode,
+              'run_id': os.environ['GITHUB_RUN_ID'],
+              'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
+              'commit_sha': os.environ['GITHUB_SHA'],
+              'repository': os.environ['GITHUB_REPOSITORY'],
+              'signature_required': True,
+              'signature_present': signature.exists(),
+              'signature_verified': signature_verified,
+              'artifact_signed': signature_verified,
+              'signature_algorithm': 'RSA-SHA256',
+              'artifact_name': artifact.name,
+              'artifact_sha256': sha256(artifact),
+              'signature_sha256': sha256(signature),
+              'public_key_sha256': sha256(public_key),
+              'scope': 'controlled_zip_artifact_fixture'
+          }
+
+          (proof / 'summary.json').write_text(
+              json.dumps(summary, indent=2),
+              encoding='utf-8'
+          )
+
+          print('Mode:', mode)
+          print('Artifact generated:', artifact.exists())
+          print('Signature required: True')
+          print('Signature present:', signature.exists())
+          print('Public key present:', public_key.exists())
+          print('Signature verified:', signature_verified)
+          print('Artifact SHA-256:', sha256(artifact))
+          print('Signature SHA-256:', sha256(signature))
+          print('Scope: controlled test artifact only')
+          PY
+
+      - name: Upload artifact signature evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: fm1-er020-signature-${{ github.run_id }}-${{ github.run_attempt }}
+          path: er020-evidence/
+          if-no-files-found: error
+          retention-days: 7
