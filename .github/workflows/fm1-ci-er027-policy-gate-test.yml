@@ -74,7 +74,7 @@ jobs:
             --format=json \
             --data er027-evidence/policy.rego \
             --input er027-evidence/input.json \
-            'data.release.allow == true' \
+            'data.release.allow; data.release.allow == true' \
             > er027-evidence/opa-result.json \
             2> er027-evidence/opa-error.log
 
