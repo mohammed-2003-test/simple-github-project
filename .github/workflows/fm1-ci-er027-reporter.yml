@@ -158,7 +158,7 @@ jobs:
               '--format=json',
               '--data', str(policy),
               '--input', str(input_file),
-              'data.release.allow == true'
+              'data.release.allow; data.release.allow == true'
           ], capture_output=True, text=True, timeout=30)
 
           if verification.returncode not in (0, 1):
