@@ -53,6 +53,9 @@ jobs:
 
           mode = os.environ["MODE"]
 
+          if mode not in ("failure", "pass"):
+              raise RuntimeError("Invalid test mode")
+
           data = {
               "security_scan_passed": mode == "pass",
               "release_approved": True
@@ -61,6 +64,8 @@ jobs:
           Path("er027-evidence/input.json").write_text(
               json.dumps(data, indent=2)
           )
+
+          print("Test input:", json.dumps(data))
           PY
 
       - name: Execute actual OPA policy gate
@@ -70,11 +75,10 @@ jobs:
           set +e
 
           opa eval \
-            --fail \
             --format=json \
             --data er027-evidence/policy.rego \
             --input er027-evidence/input.json \
-            'data.release.allow; data.release.allow == true' \
+            'data.release.allow' \
             > er027-evidence/opa-result.json \
             2> er027-evidence/opa-error.log
 
@@ -94,10 +98,14 @@ jobs:
           mode = os.environ["MODE"]
           exit_code = int(os.environ["GATE_EXIT"])
 
-          if exit_code not in (0, 1):
-              raise RuntimeError(
-                  f"Unexpected OPA execution error: {exit_code}"
-              )
+          print("OPA execution exit code:", exit_code)
+          print("OPA raw result:")
+          print((root / "opa-result.json").read_text())
+          print("OPA error output:")
+          print((root / "opa-error.log").read_text())
+
+          if exit_code != 0:
+              raise RuntimeError("OPA evaluation failed")
 
           if (root / "opa-error.log").read_text().strip():
               raise RuntimeError("OPA reported an execution error")
@@ -106,27 +114,26 @@ jobs:
               (root / "opa-result.json").read_text()
           )
 
-          expressions = [
-              expression
-              for item in result.get("result", [])
-              for expression in item.get("expressions", [])
-          ]
+          rows = result.get("result", [])
 
-          passed = (
-              exit_code == 0
-              and any(
-                  expression.get("value") is True
-                  for expression in expressions
-              )
-          )
+          if len(rows) != 1:
+              raise RuntimeError("Expected exactly one policy result")
 
-          if mode == "failure":
-              assert exit_code == 1
-              assert not passed
-              assert not result.get("result")
+          expressions = rows[0].get("expressions", [])
 
-          if mode == "pass":
-              assert passed
+          if len(expressions) != 1:
+              raise RuntimeError("Expected exactly one expression")
+
+          passed = expressions[0].get("value")
+
+          if type(passed) is not bool:
+              raise RuntimeError("Expected Boolean policy result")
+
+          if mode == "failure" and passed is not False:
+              raise RuntimeError("Expected policy rejection")
+
+          if mode == "pass" and passed is not True:
+              raise RuntimeError("Expected policy acceptance")
 
           def sha256(path):
               return hashlib.sha256(
@@ -160,11 +167,11 @@ jobs:
           print("Mode:", mode)
           print("Policy engine: OPA")
           print("Policy gate required: True")
-          print("Actual policy gate exit code:", exit_code)
+          print("OPA execution exit code:", exit_code)
           print("Policy gate passed:", passed)
           print("Policy gate failed:", not passed)
           print("Policy SHA-256:", summary["policy_sha256"])
-          print("Scope: controlled OPA policy fixture")
+          print("Policy evaluation successfully verified")
           PY
 
       - name: Upload policy gate evidence
