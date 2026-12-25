@@ -1,0 +1,176 @@
+
+name: FM1 CI ER027 Policy Gate Test
+
+run-name: ER027 ${{ inputs.mode }} policy gate fixture
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Policy gate test mode"
+        required: true
+        default: failure
+        type: choice
+        options:
+          - failure
+          - pass
+
+permissions:
+  contents: read
+
+jobs:
+  policy-gate:
+    name: FM1 ER027 Required Policy Gate
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Install Open Policy Agent
+        uses: open-policy-agent/setup-opa@v2
+        with:
+          version: "1.0.0"
+
+      - name: Create policy and test input
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          mkdir -p er027-evidence
+
+          cat > er027-evidence/policy.rego <<'REGO'
+          package release
+
+          default allow := false
+
+          allow if {
+              input.security_scan_passed == true
+              input.release_approved == true
+          }
+          REGO
+
+          python3 - <<'PY'
+          import os
+          import json
+          from pathlib import Path
+
+          mode = os.environ["MODE"]
+
+          data = {
+              "security_scan_passed": mode == "pass",
+              "release_approved": True
+          }
+
+          Path("er027-evidence/input.json").write_text(
+              json.dumps(data, indent=2)
+          )
+          PY
+
+      - name: Execute actual OPA policy gate
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set +e
+
+          opa eval \
+            --fail \
+            --format=json \
+            --data er027-evidence/policy.rego \
+            --input er027-evidence/input.json \
+            'data.release.allow == true' \
+            > er027-evidence/opa-result.json \
+            2> er027-evidence/opa-error.log
+
+          GATE_EXIT=$?
+
+          set -e
+
+          export GATE_EXIT
+
+          python3 - <<'PY'
+          import os
+          import json
+          import hashlib
+          from pathlib import Path
+
+          root = Path("er027-evidence")
+          mode = os.environ["MODE"]
+          exit_code = int(os.environ["GATE_EXIT"])
+
+          if exit_code not in (0, 1):
+              raise RuntimeError(
+                  f"Unexpected OPA execution error: {exit_code}"
+              )
+
+          if (root / "opa-error.log").read_text().strip():
+              raise RuntimeError("OPA reported an execution error")
+
+          result = json.loads(
+              (root / "opa-result.json").read_text()
+          )
+
+          expressions = [
+              expression
+              for item in result.get("result", [])
+              for expression in item.get("expressions", [])
+          ]
+
+          passed = (
+              exit_code == 0
+              and any(
+                  expression.get("value") is True
+                  for expression in expressions
+              )
+          )
+
+          if mode == "failure":
+              assert exit_code == 1
+              assert not passed
+              assert not result.get("result")
+
+          if mode == "pass":
+              assert passed
+
+          def sha256(path):
+              return hashlib.sha256(
+                  path.read_bytes()
+              ).hexdigest()
+
+          summary = {
+              "trigger_id": "ER-027",
+              "event_type": "ci.policy_gate.failed",
+              "mode": mode,
+              "policy_engine": "OPA",
+              "policy_gate_required": True,
+              "policy_gate_passed": passed,
+              "policy_gate_failed": not passed,
+              "gate_exit_code": exit_code,
+              "policy_sha256": sha256(root / "policy.rego"),
+              "input_sha256": sha256(root / "input.json"),
+              "result_sha256": sha256(root / "opa-result.json"),
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "branch": os.environ["GITHUB_REF_NAME"],
+              "commit_sha": os.environ["GITHUB_SHA"],
+              "workflow_run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "scope": "controlled_opa_policy_fixture"
+          }
+
+          (root / "summary.json").write_text(
+              json.dumps(summary, indent=2)
+          )
+
+          print("Mode:", mode)
+          print("Policy engine: OPA")
+          print("Policy gate required: True")
+          print("Actual policy gate exit code:", exit_code)
+          print("Policy gate passed:", passed)
+          print("Policy gate failed:", not passed)
+          print("Policy SHA-256:", summary["policy_sha256"])
+          print("Scope: controlled OPA policy fixture")
+          PY
+
+      - name: Upload policy gate evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: fm1-er027-policy-${{ github.run_id }}-${{ github.run_attempt }}
+          path: er027-evidence/
+          if-no-files-found: error
+          retention-days: 7
