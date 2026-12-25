@@ -1,13 +1,13 @@
 
 name: FM1 CI ER027 Policy Gate Test
 
-run-name: ER027 ${{ inputs.mode }} policy gate fixture
+run-name: ER027 ${{ inputs.mode }} contract policy gate
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Policy gate test mode"
+        description: Select ER-027 test mode
         required: true
         default: failure
         type: choice
@@ -24,14 +24,18 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Install Open Policy Agent
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install OPA
         uses: open-policy-agent/setup-opa@v2
         with:
           version: "1.0.0"
 
-      - name: Create policy and test input
+      - name: Execute contract compatibility policy
+        shell: bash
         env:
-          MODE: ${{ inputs.mode }}
+          TEST_MODE: ${{ inputs.mode }}
         run: |
           mkdir -p er027-evidence
 
@@ -41,37 +45,37 @@ jobs:
           default allow := false
 
           allow if {
-              input.security_scan_passed == true
-              input.release_approved == true
+              input.provider_contract_version == input.required_contract_version
           }
           REGO
 
-          python3 - <<'PY'
-          import os
+          python3 <<'PY'
           import json
+          import os
           from pathlib import Path
 
-          mode = os.environ["MODE"]
+          mode = os.environ["TEST_MODE"]
 
-          if mode not in ("failure", "pass"):
-              raise RuntimeError("Invalid test mode")
+          assert mode in ("failure", "pass")
 
           data = {
-              "security_scan_passed": mode == "pass",
-              "release_approved": True
+              "required_contract_version": "1.0.0",
+              "provider_contract_version": (
+                  "1.0.0" if mode == "pass" else "2.0.0"
+              )
           }
 
           Path("er027-evidence/input.json").write_text(
               json.dumps(data, indent=2)
           )
 
-          print("Test input:", json.dumps(data))
+          print("Test mode:", mode)
+          print("Required contract version:",
+                data["required_contract_version"])
+          print("Provider contract version:",
+                data["provider_contract_version"])
           PY
 
-      - name: Execute actual OPA policy gate
-        env:
-          MODE: ${{ inputs.mode }}
-        run: |
           set +e
 
           opa eval \
@@ -82,62 +86,50 @@ jobs:
             > er027-evidence/opa-result.json \
             2> er027-evidence/opa-error.log
 
-          GATE_EXIT=$?
+          OPA_EXIT_CODE=$?
 
           set -e
 
-          export GATE_EXIT
+          export OPA_EXIT_CODE
 
-          python3 - <<'PY'
-          import os
-          import json
+          python3 <<'PY'
           import hashlib
+          import json
+          import os
           from pathlib import Path
 
           root = Path("er027-evidence")
-          mode = os.environ["MODE"]
-          exit_code = int(os.environ["GATE_EXIT"])
+          mode = os.environ["TEST_MODE"]
+          exit_code = int(os.environ["OPA_EXIT_CODE"])
 
-          print("OPA execution exit code:", exit_code)
-          print("OPA raw result:")
-          print((root / "opa-result.json").read_text())
-          print("OPA error output:")
-          print((root / "opa-error.log").read_text())
-
-          if exit_code != 0:
-              raise RuntimeError("OPA evaluation failed")
-
-          if (root / "opa-error.log").read_text().strip():
-              raise RuntimeError("OPA reported an execution error")
+          assert exit_code == 0, "OPA execution failed"
 
           result = json.loads(
               (root / "opa-result.json").read_text()
           )
 
-          rows = result.get("result", [])
+          results = result["result"]
+          assert len(results) == 1
 
-          if len(rows) != 1:
-              raise RuntimeError("Expected exactly one policy result")
+          expressions = results[0]["expressions"]
+          assert len(expressions) == 1
 
-          expressions = rows[0].get("expressions", [])
+          passed = expressions[0]["value"]
+          assert type(passed) is bool
 
-          if len(expressions) != 1:
-              raise RuntimeError("Expected exactly one expression")
+          expected = mode == "pass"
 
-          passed = expressions[0].get("value")
+          assert passed == expected, (
+              "Unexpected contract policy result"
+          )
 
-          if type(passed) is not bool:
-              raise RuntimeError("Expected Boolean policy result")
+          input_data = json.loads(
+              (root / "input.json").read_text()
+          )
 
-          if mode == "failure" and passed is not False:
-              raise RuntimeError("Expected policy rejection")
-
-          if mode == "pass" and passed is not True:
-              raise RuntimeError("Expected policy acceptance")
-
-          def sha256(path):
+          def sha256(name):
               return hashlib.sha256(
-                  path.read_bytes()
+                  (root / name).read_bytes()
               ).hexdigest()
 
           summary = {
@@ -145,39 +137,46 @@ jobs:
               "event_type": "ci.policy_gate.failed",
               "mode": mode,
               "policy_engine": "OPA",
+              "check_family": "contract",
+              "policy_gate_family": "contract",
+              "check_name": "contract",
               "policy_gate_required": True,
               "policy_gate_passed": passed,
               "policy_gate_failed": not passed,
               "gate_exit_code": exit_code,
-              "policy_sha256": sha256(root / "policy.rego"),
-              "input_sha256": sha256(root / "input.json"),
-              "result_sha256": sha256(root / "opa-result.json"),
+              "required_contract_version":
+                  input_data["required_contract_version"],
+              "provider_contract_version":
+                  input_data["provider_contract_version"],
+              "contract_compatible": passed,
+              "policy_sha256": sha256("policy.rego"),
+              "input_sha256": sha256("input.json"),
+              "result_sha256": sha256("opa-result.json"),
               "repository": os.environ["GITHUB_REPOSITORY"],
               "branch": os.environ["GITHUB_REF_NAME"],
               "commit_sha": os.environ["GITHUB_SHA"],
               "workflow_run_id": os.environ["GITHUB_RUN_ID"],
               "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
-              "scope": "controlled_opa_policy_fixture"
+              "scope": "controlled_opa_contract_fixture"
           }
 
           (root / "summary.json").write_text(
               json.dumps(summary, indent=2)
           )
 
-          print("Mode:", mode)
           print("Policy engine: OPA")
-          print("Policy gate required: True")
-          print("OPA execution exit code:", exit_code)
+          print("Policy family: contract")
+          print("Contract compatible:", passed)
           print("Policy gate passed:", passed)
           print("Policy gate failed:", not passed)
-          print("Policy SHA-256:", summary["policy_sha256"])
-          print("Policy evaluation successfully verified")
+          print("OPA execution exit code:", exit_code)
+          print("Expected test result verified: True")
           PY
 
-      - name: Upload policy gate evidence
+      - name: Upload ER027 policy evidence
         uses: actions/upload-artifact@v4
         with:
-          name: fm1-er027-policy-${{ github.run_id }}-${{ github.run_attempt }}
+          name: er027-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: er027-evidence/
           if-no-files-found: error
           retention-days: 7

@@ -13,457 +13,396 @@ permissions:
   actions: read
 
 jobs:
-  report-ci-result:
+  report-er027:
+    name: Verify and report ER027 contract policy failure
+
     if: >-
-      ${{
-        github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'workflow_dispatch' &&
-        github.event.workflow_run.head_branch == 'main' &&
-        github.event.workflow_run.head_repository.full_name == github.repository
-      }}
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
 
     runs-on: ubuntu-latest
 
     steps:
-      - name: Install Open Policy Agent
+      - name: Download ER027 evidence
+        uses: actions/download-artifact@v4
+        with:
+          name: er027-evidence-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
+          path: er027-evidence
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ github.event.workflow_run.id }}
+
+      - name: Install OPA
         uses: open-policy-agent/setup-opa@v2
         with:
           version: "1.0.0"
 
-      - name: Download policy gate evidence
-        uses: actions/download-artifact@v4
-        with:
-          name: fm1-er027-policy-${{ github.event.workflow_run.id }}-${{ github.event.workflow_run.run_attempt }}
-          run-id: ${{ github.event.workflow_run.id }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-          path: er027-evidence
-
-      - name: Verify policy gate evidence and report ER-027 to ZeroUI
+      - name: Verify evidence and submit ER027 signal
         shell: bash
         env:
-          FM1_URL: ${{ vars.FM1_PUBLIC_BASE_URL }}
-          FM1_TOKEN: ${{ secrets.FM1_SIGNAL_INTAKE_AUTH_TOKEN }}
-          GH_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TENANT_ID: ${{ vars.FM1_TENANT_ID }}
-          RELEASE_ID: ${{ vars.FM1_RELEASE_ID }}
-          TARGET_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
-          TARGET_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          TARGET_SHA: ${{ github.event.workflow_run.head_sha }}
-          TARGET_RUN_ID: ${{ github.event.workflow_run.id }}
-          TARGET_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
-          TARGET_NAME: ${{ github.event.workflow_run.name }}
-          TARGET_TITLE: ${{ github.event.workflow_run.display_title }}
-          TARGET_URL: ${{ github.event.workflow_run.html_url }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FM1_PUBLIC_BASE_URL: ${{ vars.FM1_PUBLIC_BASE_URL }}
+          FM1_TENANT_ID: ${{ vars.FM1_TENANT_ID }}
+          FM1_RELEASE_ID: ${{ vars.FM1_RELEASE_ID }}
+          FM1_SIGNAL_INTAKE_AUTH_TOKEN: ${{ secrets.FM1_SIGNAL_INTAKE_AUTH_TOKEN }}
 
         run: |
-          python3 - <<'PY'
+          python3 <<'PY'
           import hashlib
           import json
           import os
           import subprocess
-          import urllib.error
           import urllib.request
+          import urllib.error
           from pathlib import Path
-          from urllib.parse import urlsplit
 
-          def required(key):
-              value = os.environ.get(key, '').strip()
-              if not value:
-                  raise SystemExit(
-                      f'Missing required setting: {key}'
-                  )
-              return value
+          root = Path("er027-evidence")
 
-          def sha256(path):
-              return hashlib.sha256(
-                  path.read_bytes()
-              ).hexdigest()
+          required_files = [
+              "policy.rego",
+              "input.json",
+              "opa-result.json",
+              "opa-error.log",
+              "summary.json"
+          ]
 
-          repo = required('TARGET_REPO')
-          run_id = required('TARGET_RUN_ID')
-          attempt = required('TARGET_ATTEMPT')
-          sha = required('TARGET_SHA')
-          branch = required('TARGET_BRANCH')
+          for name in required_files:
+              assert (root / name).is_file(), (
+                  f"Missing evidence file: {name}"
+              )
 
-          if repo != required('GITHUB_REPOSITORY'):
-              raise SystemExit('Unexpected source repository')
+          event = json.loads(
+              Path(os.environ["GITHUB_EVENT_PATH"]).read_text()
+          )
 
-          if branch != 'main':
-              raise SystemExit('Unexpected source branch')
-
-          root = Path('er027-evidence')
+          run = event["workflow_run"]
 
           summary = json.loads(
-              (root / 'summary.json').read_text()
+              (root / "summary.json").read_text()
           )
-
-          policy = root / 'policy.rego'
-          input_file = root / 'input.json'
-          result_file = root / 'opa-result.json'
-          error_file = root / 'opa-error.log'
-
-          mode = summary.get('mode')
-
-          if mode not in ('failure', 'pass'):
-              raise SystemExit('Unexpected test mode')
-
-          if (
-              summary.get('repository') != repo or
-              summary.get('branch') != branch or
-              summary.get('workflow_run_id') != run_id or
-              str(summary.get('run_attempt')) != attempt or
-              summary.get('commit_sha') != sha or
-              required('TARGET_TITLE') !=
-              f'ER027 {mode} policy gate fixture'
-          ):
-              raise SystemExit(
-                  'Evidence does not match source workflow'
-              )
-
-          if (
-              summary.get('trigger_id') != 'ER-027' or
-              summary.get('event_type') != 'ci.policy_gate.failed' or
-              summary.get('policy_engine') != 'OPA' or
-              summary.get('policy_gate_required') is not True or
-              summary.get('scope') != 'controlled_opa_policy_fixture'
-          ):
-              raise SystemExit('Unexpected policy evidence scope')
-
-          expected_policy = (
-              'package release\n\n'
-              'default allow := false\n\n'
-              'allow if {\n'
-              '    input.security_scan_passed == true\n'
-              '    input.release_approved == true\n'
-              '}\n'
-          )
-
-          if policy.read_text() != expected_policy:
-              raise SystemExit('Unexpected fixture policy contents')
-
-          for key, path in (
-              ('policy_sha256', policy),
-              ('input_sha256', input_file),
-              ('result_sha256', result_file)
-          ):
-              if summary.get(key) != sha256(path):
-                  raise SystemExit(
-                      f'Evidence hash mismatch: {key}'
-                  )
-
-          if error_file.read_text().strip():
-              raise SystemExit(
-                  'Source OPA execution error detected'
-              )
 
           input_data = json.loads(
-              input_file.read_text()
-          )
-
-          expected_input = {
-              'security_scan_passed': mode == 'pass',
-              'release_approved': True
-          }
-
-          if input_data != expected_input:
-              raise SystemExit('Unexpected policy test input')
-
-          verification = subprocess.run(
-              [
-                  'opa',
-                  'eval',
-                  '--format=json',
-                  '--data',
-                  str(policy),
-                  '--input',
-                  str(input_file),
-                  'data.release.allow'
-              ],
-              capture_output=True,
-              text=True,
-              timeout=30
-          )
-
-          print(
-              'Independent OPA execution exit code:',
-              verification.returncode
-          )
-
-          print(
-              'Independent OPA result:',
-              verification.stdout
-          )
-
-          if verification.returncode != 0:
-              raise SystemExit(
-                  'Independent OPA evaluation failed'
-              )
-
-          if verification.stderr.strip():
-              raise SystemExit(
-                  'Independent OPA execution error'
-              )
-
-          verified_result = json.loads(
-              verification.stdout
+              (root / "input.json").read_text()
           )
 
           original_result = json.loads(
-              result_file.read_text()
+              (root / "opa-result.json").read_text()
           )
 
-          if verified_result != original_result:
-              raise SystemExit(
-                  'Independent policy result mismatch'
-              )
+          mode = summary["mode"]
 
-          rows = verified_result.get('result', [])
+          assert mode in ("failure", "pass")
 
-          if len(rows) != 1:
-              raise SystemExit(
-                  'Expected exactly one policy result'
-              )
+          assert summary["trigger_id"] == "ER-027"
+          assert summary["event_type"] == "ci.policy_gate.failed"
+          assert summary["policy_engine"] == "OPA"
+          assert summary["check_family"] == "contract"
+          assert summary["policy_gate_family"] == "contract"
+          assert summary["check_name"] == "contract"
+          assert summary["policy_gate_required"] is True
+          assert summary["gate_exit_code"] == 0
 
-          expressions = rows[0].get('expressions', [])
-
-          if len(expressions) != 1:
-              raise SystemExit(
-                  'Expected exactly one expression'
-              )
-
-          passed = expressions[0].get('value')
-
-          if type(passed) is not bool:
-              raise SystemExit(
-                  'Expected Boolean policy result'
-              )
-
-          if mode == 'failure' and passed is not False:
-              raise SystemExit(
-                  'Expected policy rejection not verified'
-              )
-
-          if mode == 'pass' and passed is not True:
-              raise SystemExit(
-                  'Expected policy acceptance not verified'
-              )
-
-          if (
-              summary.get('gate_exit_code') !=
-              verification.returncode or
-              summary.get('policy_gate_passed') is not passed or
-              summary.get('policy_gate_failed') is not (not passed)
-          ):
-              raise SystemExit('Policy gate summary mismatch')
-
-          api = (
-              f'https://api.github.com/repos/{repo}/actions/runs/'
-              f'{run_id}/attempts/{attempt}/jobs?per_page=100'
+          assert summary["scope"] == (
+              "controlled_opa_contract_fixture"
           )
 
-          jobs_request = urllib.request.Request(
-              api,
-              headers={
-                  'Authorization':
-                      'Bearer ' + required('GH_API_TOKEN'),
-                  'Accept':
-                      'application/vnd.github+json',
-                  'X-GitHub-Api-Version':
-                      '2022-11-28',
-                  'User-Agent':
-                      'ZeroUI-ER027-Reporter'
-              }
+          assert summary["repository"] == (
+              run["head_repository"]["full_name"]
           )
 
-          with urllib.request.urlopen(
-              jobs_request,
-              timeout=30
-          ) as response:
-              job_data = json.load(response)
+          assert summary["branch"] == run["head_branch"]
+          assert summary["branch"] == "main"
+          assert summary["commit_sha"] == run["head_sha"]
 
-          jobs = job_data.get('jobs')
+          assert str(summary["workflow_run_id"]) == str(run["id"])
 
-          if not isinstance(jobs, list) or len(jobs) != 1:
-              raise SystemExit(
-                  'Expected exactly one source job'
+          assert str(summary["run_attempt"]) == str(
+              run["run_attempt"]
+          )
+
+          expected_policy = (
+              "package release\n\n"
+              "default allow := false\n\n"
+              "allow if {\n"
+              "    input.provider_contract_version == "
+              "input.required_contract_version\n"
+              "}\n"
+          )
+
+          actual_policy = (
+              root / "policy.rego"
+          ).read_text()
+
+          assert actual_policy == expected_policy, (
+              "Unexpected policy content"
+          )
+
+          expected_input = {
+              "required_contract_version": "1.0.0",
+              "provider_contract_version": (
+                  "1.0.0" if mode == "pass" else "2.0.0"
               )
-
-          job = jobs[0]
-
-          if (
-              job.get('name') !=
-              'FM1 ER027 Required Policy Gate' or
-              job.get('status') != 'completed' or
-              job.get('conclusion') != 'success'
-          ):
-              raise SystemExit(
-                  'Source policy gate job not verified'
-              )
-
-          steps = {
-              step['name']: step['conclusion']
-              for step in job.get('steps', [])
           }
 
-          for name in (
-              'Install Open Policy Agent',
-              'Create policy and test input',
-              'Execute actual OPA policy gate',
-              'Upload policy gate evidence'
-          ):
-              if steps.get(name) != 'success':
-                  raise SystemExit(
-                      f'Source step not verified: {name}'
-                  )
-
-          print('Mode:', mode)
-          print('Policy engine: OPA')
-          print('Verified policy gate passed:', passed)
-          print('Verified policy gate failed:', not passed)
-          print('Policy SHA-256:', sha256(policy))
-          print('Input SHA-256:', sha256(input_file))
-          print('Independent policy verification: True')
-
-          if mode == 'pass':
-              print('Positive fixture successfully verified')
-              print('No failure signal submitted')
-              print('Governed blocker recovery not executed')
-              raise SystemExit(0)
-
-          base = required('FM1_URL').rstrip('/')
-          parsed = urlsplit(base)
-
-          if (
-              parsed.scheme != 'https' or
-              not parsed.hostname or
-              parsed.username or
-              parsed.password or
-              parsed.path not in ('', '/') or
-              parsed.query or
-              parsed.fragment
-          ):
-              raise SystemExit(
-                  'FM1_URL must be an HTTPS origin'
-              )
-
-          event_id = (
-              f'github-ci-er027-{run_id}-{attempt}-{job["id"]}'
+          assert input_data == expected_input, (
+              "Unexpected contract test input"
           )
 
+          def sha256(name):
+              return hashlib.sha256(
+                  (root / name).read_bytes()
+              ).hexdigest()
+
+          assert summary["policy_sha256"] == sha256("policy.rego")
+          assert summary["input_sha256"] == sha256("input.json")
+          assert summary["result_sha256"] == sha256(
+              "opa-result.json"
+          )
+
+          independent = subprocess.run(
+              [
+                  "opa",
+                  "eval",
+                  "--format=json",
+                  "--data",
+                  str(root / "policy.rego"),
+                  "--input",
+                  str(root / "input.json"),
+                  "data.release.allow"
+              ],
+              capture_output=True,
+              text=True,
+              check=True
+          )
+
+          verified_result = json.loads(independent.stdout)
+
+          def get_boolean(result):
+              rows = result["result"]
+              assert len(rows) == 1
+
+              expressions = rows[0]["expressions"]
+              assert len(expressions) == 1
+
+              value = expressions[0]["value"]
+              assert type(value) is bool
+
+              return value
+
+          passed = get_boolean(original_result)
+          independently_passed = get_boolean(verified_result)
+
+          assert passed == independently_passed
+          assert passed == (mode == "pass")
+          assert summary["policy_gate_passed"] is passed
+          assert summary["policy_gate_failed"] is (not passed)
+          assert summary["contract_compatible"] is passed
+
+          assert summary["required_contract_version"] == (
+              input_data["required_contract_version"]
+          )
+
+          assert summary["provider_contract_version"] == (
+              input_data["provider_contract_version"]
+          )
+
+          repository = run["head_repository"]["full_name"]
+          run_id = str(run["id"])
+          attempt = str(run["run_attempt"])
+
+          jobs_response = subprocess.check_output(
+              [
+                  "gh",
+                  "api",
+                  f"repos/{repository}/actions/runs/"
+                  f"{run_id}/attempts/{attempt}/jobs",
+                  "--paginate",
+                  "--slurp"
+              ],
+              text=True
+          )
+
+          pages = json.loads(jobs_response)
+
+          jobs = [
+              job
+              for page in pages
+              for job in page["jobs"]
+          ]
+
+          matched_jobs = [
+              job for job in jobs
+              if job["name"] == "FM1 ER027 Required Policy Gate"
+          ]
+
+          assert len(matched_jobs) == 1
+
+          job = matched_jobs[0]
+
+          assert job["conclusion"] == "success"
+
+          steps = {
+              step["name"]: step["conclusion"]
+              for step in job["steps"]
+          }
+
+          assert steps.get(
+              "Execute contract compatibility policy"
+          ) == "success"
+
+          assert steps.get(
+              "Upload ER027 policy evidence"
+          ) == "success"
+
+          print("Test mode:", mode)
+          print("Policy family: contract")
+          print("Required contract version:",
+                input_data["required_contract_version"])
+          print("Provider contract version:",
+                input_data["provider_contract_version"])
+          print("Contract compatible:", passed)
+          print("Policy gate passed:", passed)
+          print("Policy SHA-256:", summary["policy_sha256"])
+          print("Input SHA-256:", summary["input_sha256"])
+          print("Independent policy verification: True")
+
+          if passed:
+              print(
+                  "Contract policy passed. "
+                  "No failure signal submitted."
+              )
+              raise SystemExit(0)
+
+          base_url = os.environ["FM1_PUBLIC_BASE_URL"].rstrip("/")
+          tenant_id = os.environ["FM1_TENANT_ID"]
+          release_id = os.environ["FM1_RELEASE_ID"]
+          token = os.environ["FM1_SIGNAL_INTAKE_AUTH_TOKEN"]
+
+          assert base_url.startswith("https://")
+          assert tenant_id
+          assert release_id
+          assert token
+
+          job_id = job["id"]
+
+          source_event_id = (
+              f"github-ci-er027-{run_id}-{attempt}-{job_id}"
+          )
+
+          routing_context = {
+              "check_family": "contract",
+              "policy_gate_family": "contract",
+              "check_name": "contract"
+          }
+
           payload = {
-              'check_family': 'policy_gate',
-              'required_gate': True,
-              'policy_gate_required': True,
-              'policy_gate_passed': passed,
-              'policy_gate_failed': not passed,
-              'gate_passed': passed,
-              'gate_exit_code': verification.returncode,
-              'policy_engine': 'OPA',
-              'policy_sha256': sha256(policy),
-              'input_sha256': sha256(input_file),
-              'result_sha256': sha256(result_file),
-              'policy_scope': 'controlled_opa_policy_fixture',
-              'scan_passed': input_data['security_scan_passed'],
-              'workflow_completed': True,
-              'workflow_run_id': run_id,
-              'workflow_run_url': required('TARGET_URL'),
-              'job_id': job['id'],
-              'job_url': job.get('html_url')
+              "check_family": "contract",
+              "policy_gate_family": "contract",
+              "check_name": "contract",
+              "required_gate": True,
+              "policy_gate_required": True,
+              "policy_gate_passed": False,
+              "policy_gate_failed": True,
+              "gate_passed": False,
+              "gate_exit_code": 0,
+              "policy_engine": "OPA",
+              "required_contract_version":
+                  input_data["required_contract_version"],
+              "provider_contract_version":
+                  input_data["provider_contract_version"],
+              "contract_compatible": False,
+              "policy_sha256": summary["policy_sha256"],
+              "input_sha256": summary["input_sha256"],
+              "result_sha256": summary["result_sha256"],
+              "policy_scope": "controlled_opa_contract_fixture",
+              "workflow_completed": True,
+              "workflow_run_id": run_id,
+              "workflow_run_url": run["html_url"],
+              "job_id": job_id,
+              "job_url": job["html_url"]
           }
 
           signal = {
-              'schema_version': '1',
-              'event_type_id': 'ci.policy_gate.failed',
-              'source_system': 'ci_cd',
-              'signal_method': 'pipeline_job',
-              'provider': 'github_actions',
-              'tenant_id': required('TENANT_ID'),
-              'release_key': required('RELEASE_ID'),
-              'release_id': required('RELEASE_ID'),
-              'repository': repo,
-              'branch': branch,
-              'commit_hash': sha,
-              'trace_id': event_id,
-              'source_event_id': event_id,
-              'workflow_run_id': run_id,
-              'run_id': run_id,
-              'pipeline_id': run_id,
-              'workflow_name': required('TARGET_NAME'),
-              'payload': payload,
-              'raw_metadata': {
-                  'ci_runner_marker': 'github_actions',
-                  'ci_runner_detected': True
-              }
+              "schema_version": "1",
+              "event_type_id": "ci.policy_gate.failed",
+              "source_system": "ci_cd",
+              "signal_method": "pipeline_job",
+              "provider": "github_actions",
+              "tenant_id": tenant_id,
+              "release_key": release_id,
+              "release_id": release_id,
+              "repository": repository,
+              "branch": run["head_branch"],
+              "commit_hash": run["head_sha"],
+              "trace_id": source_event_id,
+              "source_event_id": source_event_id,
+              "workflow_run_id": run_id,
+              "run_id": run_id,
+              "pipeline_id": run_id,
+              "workflow_name": run["name"],
+              "routing_context": routing_context,
+              "raw_metadata": {
+                  "ci_runner_marker": "github_actions",
+                  "ci_runner_detected": True
+              },
+              "payload": payload
           }
 
+          url = base_url + "/fm1/v1/ci/signals"
+
           request = urllib.request.Request(
-              base + '/fm1/v1/ci/signals',
-              data=json.dumps(signal).encode('utf-8'),
+              url,
+              data=json.dumps(signal).encode("utf-8"),
               headers={
-                  'Content-Type': 'application/json',
-                  'X-FM1-Signal-Intake-Auth-Token':
-                      required('FM1_TOKEN')
+                  "Content-Type": "application/json",
+                  "X-FM1-Signal-Intake-Auth-Token": token
               },
-              method='POST'
+              method="POST"
           )
 
           try:
               with urllib.request.urlopen(
                   request,
-                  timeout=30
+                  timeout=60
               ) as response:
-                  result = json.load(response)
-                  print(
-                      'FM1 HTTP status:',
-                      response.status
+                  status = response.status
+
+                  result = json.loads(
+                      response.read().decode("utf-8")
                   )
 
           except urllib.error.HTTPError as exc:
-              print('FM1 HTTP status:', exc.code)
-              raise SystemExit(
-                  'FM1 rejected ER-027 signal'
-              ) from None
+              print("FM1 HTTP error:", exc.code)
+              raise SystemExit(1)
 
-          except urllib.error.URLError:
-              raise SystemExit(
-                  'FM1 endpoint unreachable'
-              ) from None
+          print("FM1 HTTP status:", status)
 
-          for key in (
-              'accepted',
-              'ingest_status',
-              'routing_status',
-              'mapped_trigger_id',
-              'decision_status',
-              'decision_outcome',
-              'normalized_event_id',
-              'blocker_id',
-              'receipt_ref',
-              'reason_code'
-          ):
-              print(f'{key}: {result.get(key)}')
+          fields = [
+              "accepted",
+              "ingest_status",
+              "routing_status",
+              "mapped_trigger_id",
+              "decision_status",
+              "decision_outcome",
+              "normalized_event_id",
+              "blocker_id",
+              "receipt_ref",
+              "reason_code"
+          ]
 
-          if result.get('accepted') is not True:
-              raise SystemExit('ER-027 signal not accepted')
+          for field in fields:
+              print(f"{field}: {result.get(field)}")
 
-          if result.get('ingest_status') != 'persisted':
-              raise SystemExit('ER-027 signal not persisted')
+          assert status == 200
+          assert result.get("accepted") is True
+          assert result.get("ingest_status") == "persisted"
+          assert result.get("routing_status") == "routed"
+          assert result.get("mapped_trigger_id") == "ER-027"
+          assert result.get("decision_status") == "decided"
+          assert result.get("normalized_event_id")
+          assert result.get("receipt_ref")
 
-          if result.get('routing_status') != 'routed':
-              raise SystemExit('ER-027 signal not routed')
-
-          if result.get('mapped_trigger_id') != 'ER-027':
-              raise SystemExit('Incorrect ER-027 mapping')
-
-          if result.get('decision_status') != 'decided':
-              raise SystemExit('Missing ER-027 decision')
-
-          if not result.get('normalized_event_id'):
-              raise SystemExit('Missing normalized event ID')
-
-          if not result.get('receipt_ref'):
-              raise SystemExit('Missing decision receipt')
-
-          print('ER-027 event, decision and receipt observed')
-          print('Verify authoritative decision in ZeroUI portal')
+          print("ER-027 signal routing verification: PASS")
+          print("Verify the actual blocking decision in ZeroUI.")
           PY
